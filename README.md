@@ -159,7 +159,9 @@ container thrashed.
 A container failing its healthcheck, stuck restarting, or `dead` is painted in
 the urgent colour, in the row and in the bar. The bar swaps the whale for an
 alert glyph when the docker daemon cannot be reached, so a dead daemon no longer
-looks like an idle one.
+looks like an idle one. A merely *running* container is not urgent: the bar
+shows the count and leaves the whale in the normal bar colour, because red in
+this bar means "look at this", and a healthy `docker compose up` is not news.
 
 ## Starting the daemon
 
@@ -206,7 +208,7 @@ Setup > Plugins.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `refreshIntervalSec` | `5` | Refresh cadence while the panel is open. Closed, it backs off to 30s. |
+| `refreshIntervalSec` | `5` | Refresh cadence while the panel is open. Closed, it backs off to 30s. Container start/stop/destroy events are pushed from docker and refresh the bar immediately, so the backoff only bounds the fallback poll. |
 | `nameFilter` | `""` | Only list containers whose name contains this text. |
 | `vmsOnly` | `false` | Hide plain containers and list only Windows/macOS VMs. |
 | `stopTimeoutSec` | `60` | Seconds docker may spend on a clean shutdown before killing the container. Docker's own default without this is 10 seconds — a power cut for a virtual machine. |
@@ -319,6 +321,10 @@ bind mounts. Ports are read from `HostConfig.PortBindings`, which
 survives a stop — `docker ps` reports no ports at all for a stopped container,
 which would otherwise hide the connect button on exactly the VMs you want to
 start.
+
+`events` is the one command that never returns: it re-emits docker's container
+lifecycle stream, one action name per line, and the panel restarts it if it
+dies. Everything else is a single bounded call.
 
 ## License
 

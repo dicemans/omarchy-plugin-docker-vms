@@ -492,6 +492,24 @@ cmd_stats() {
       done
 }
 
+# A stream of container lifecycle events, one action per line, forever. The
+# panel does not care which action arrived — any of them means its cached
+# listing is stale — so the payload is reduced to the action name and nothing
+# else is parsed. `--since` is not passed: the panel refreshes once when it
+# starts, which covers whatever happened while this was not running.
+#
+# Not bounded like the other commands: this one never ends, and truncating it
+# would kill the watcher. The panel reads only the fact that lines arrive.
+cmd_events() {
+  require_docker
+  exec docker events --filter type=container \
+    --filter event=create --filter event=start --filter event=restart \
+    --filter event=stop --filter event=die --filter event=destroy \
+    --filter event=pause --filter event=unpause --filter event=rename \
+    --filter event=health_status --filter event=kill \
+    --format '{{.Action}}'
+}
+
 # Open a terminal on the container. Both of these are the reason people leave
 # the panel for a shell, so they belong in it.
 cmd_terminal() {
@@ -602,6 +620,7 @@ case "${1:-}" in
   remove) cmd_remove "${2:-}" ;;
   daemon-start) cmd_daemon_start ;;
   stats) cmd_stats ;;
+  events) cmd_events ;;
   logs | shell) cmd_terminal "$1" "${2:-}" ;;
   open) cmd_open "${2:-}" "${3:-}" ;;
   folder) cmd_folder "${2:-}" ;;
@@ -612,6 +631,7 @@ case "${1:-}" in
 usage: docker-vm-ctl list [filter]
        docker-vm-ctl daemon-start
        docker-vm-ctl stats
+       docker-vm-ctl events
        docker-vm-ctl start|restart|pause|unpause|kill|remove <name>
        docker-vm-ctl stop <name> [timeout]
        docker-vm-ctl connect <name> [timeout] | viewer <name>
