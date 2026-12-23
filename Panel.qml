@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -134,8 +135,26 @@ Panel {
   readonly property bool lifecycleBusy: root.busyName !== ""
   readonly property bool launchBusy: root.launchName !== ""
 
-  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Color.accent) : "transparent"
-  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Color.accent) : "transparent"
+  // Set by the docker event stream. The stream says "something changed", not
+  // what, so one listing is enough; cleared by the refresh that consumes it.
+  property bool listDirty: false
+  // Delay before reconnecting a dead event stream. Doubled on each failed
+  // attempt and reset by every line the stream delivers.
+  property int eventsRetryMs: 2000
+
+  function startEvents() {
+    if (eventsProc.running) return
+    // Events are only delivered from now on, so whatever changed while the
+    // stream was down is not going to be announced. Reconcile once on connect
+    // rather than leaving it to the fallback poll, which can be 30s away.
+    root.refresh()
+    eventsProc.running = true
+  }
+
+  Component.onCompleted: root.startEvents()
+
+  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Commons.Color.accent) : "transparent"
+  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Commons.Color.accent) : "transparent"
 
   // Mirrors the power widget: with a count painted next to the glyph the
   // button is wider than an icon slot, so the open-panel mark has to measure
@@ -159,7 +178,12 @@ Panel {
   }
 
   function refresh() {
-    if (!listProc.running) listProc.running = true
+    // A listing already in flight may have snapshotted before the event that
+    // is asking for this one, so the request is remembered rather than dropped
+    // and replayed when that process exits.
+    if (listProc.running) { root.listDirty = true; return }
+    root.listDirty = false
+    listProc.running = true
   }
 
   // Everything the helper writes to stderr arrives here, already short by
@@ -475,6 +499,9 @@ Panel {
     // The helper prints a short code and nothing else when it fails, so this
     // stream both sets and clears the error without a second signal to race.
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: root.applyListDiagnostic(text) }
+    // A container that changed while this listing ran asked for another one;
+    // replay it now that the process is free.
+    onExited: if (root.listDirty) root.refresh()
   }
 
   Process {
@@ -527,9 +554,53 @@ Panel {
 
   onShowStatsChanged: if (!showStats) stats = ({})
 
+  // Docker says when something changed; polling alone cannot. A closed panel
+  // deliberately refreshes only every 30s, so a container started from a
+  // terminal left the bar showing the idle whale — and the count — for up to
+  // half a minute, which reads as "the widget is stuck". Subscribing makes the
+  // bar follow docker in the same moment the daemon reports the change, with
+  // the timer left in place as the fallback for events missed while the stream
+  // was down (a restarted daemon, a dropped socket).
+  Process {
+    id: eventsProc
+    command: [root.helperPath, "events"]
+    // The stream is line-delimited; each event is one line and the payload is
+    // never read, only the fact that it arrived. Coalesce, because a start
+    // and a create arrive together and one listing answers both.
+    stdout: SplitParser {
+      onRead: function(line) {
+        // A line proves the stream reached the daemon; the next outage is a
+        // fresh one and does not have to wait out this one's backoff.
+        root.eventsRetryMs = 2000
+        root.listDirty = true
+      }
+    }
+    // A dead stream is not a listing failure: the poll still refreshes, it is
+    // just slower. Bring the stream back, or the bar would stay slow forever.
+    // The delay doubles while it keeps dying (a stopped daemon, no docker at
+    // all) so a retry cannot turn into a busy loop against a socket that is
+    // not there; it never exceeds the closed-panel poll interval, which is
+    // the rate a missing stream would fall back to anyway.
+    onExited: {
+      eventsRestartTimer.interval = root.eventsRetryMs
+      root.eventsRetryMs = Math.min(root.eventsRetryMs * 2, 30000)
+      eventsRestartTimer.restart()
+    }
+  }
+
+  onListDirtyChanged: if (listDirty) root.refresh()
+
+  Timer {
+    id: eventsRestartTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.startEvents()
+  }
+
   // One timer for both states: the panel wants fresh rows every few seconds
   // while it is open, the bar count only needs to be roughly right, so a
-  // closed panel backs off to half a minute.
+  // closed panel backs off to half a minute. The event stream is what keeps
+  // that tradeoff invisible.
   Timer {
     interval: (root.opened ? root.refreshIntervalSec : Math.max(root.refreshIntervalSec, 30)) * 1000
     running: true
@@ -567,13 +638,22 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.listError !== ""
-      ? Model.GLYPH.alert
-      : (root.countInBar && !vertical
-        ? root.runningCount + " " + Model.GLYPH.docker
-        : Model.GLYPH.docker)
+    // The whale goes in `text` and the count in `labelText`, never the two
+    // glued into one string. BarIconButton fits whatever is in `text` into the
+    // icon target, so "3 <whale>" was scaled as a single 26px-wide glyph and
+    // the whale shrank to about four pixels tall. A label is drawn beside the
+    // glyph at bar font size and leaves the glyph at full size — the same
+    // split the power widget uses for its percentage.
+    text: root.listError !== "" ? Model.GLYPH.alert : Model.GLYPH.docker
+    labelText: root.listError === "" && root.countInBar && !vertical
+      ? Commons.I18n.formatNumber(root.runningCount)
+      : ""
     slotSize: Style.bar.iconSlot * (root.listError === "" && root.countInBar && !vertical ? 2 : 1)
-    active: root.runningCount > 0 || root.barUrgent
+    // Red means "look at this", not "docker is busy". Painting a healthy
+    // running container red made an ordinary `docker compose up` look like a
+    // fault, and it is the same colour the bar uses for an unhealthy or
+    // restarting container. A running count is already the state signal.
+    active: root.barUrgent
     tooltipText: root.listError !== ""
       ? Model.errorText(root.listError)
       : (root.attentionCount > 0
@@ -643,7 +723,7 @@ Panel {
         anchors.fill: parent
         z: 9
         visible: root.menuOpen
-        color: Util.alpha(root.bar ? root.bar.background : Color.background, 0.85)
+        color: Util.alpha(root.bar ? root.bar.background : Commons.Color.background, 0.85)
 
         MouseArea { anchors.fill: parent; onClicked: root.closeMenu() }
 
@@ -655,8 +735,8 @@ Panel {
           // Belt and braces: if the panel could not grow enough (a very short
           // screen), the menu is cut off rather than painted over the desktop.
           clip: true
-          color: root.bar ? root.bar.background : Color.background
-          borderSpec: Border.flat(Color.accent, Style.normalBorderWidth)
+          color: root.bar ? root.bar.background : Commons.Color.background
+          borderSpec: Border.flat(Commons.Color.accent, Style.normalBorderWidth)
           radius: Style.cornerRadius
 
           MouseArea { anchors.fill: parent; onClicked: {} }
@@ -746,7 +826,7 @@ Panel {
         anchors.fill: parent
         z: 11
         visible: root.confirmOpen
-        color: Util.alpha(root.bar ? root.bar.background : Color.background, 0.7)
+        color: Util.alpha(root.bar ? root.bar.background : Commons.Color.background, 0.7)
 
         MouseArea { anchors.fill: parent; onClicked: root.cancelRemove() }
 
@@ -756,8 +836,8 @@ Panel {
           height: confirmCard.contentTopInset + confirmCard.contentBottomInset
             + confirmText.implicitHeight + Style.space(20) + Style.space(34)
           anchors.centerIn: parent
-          color: root.bar ? root.bar.background : Color.background
-          borderSpec: Border.flat(Color.accent, Style.normalBorderWidth)
+          color: root.bar ? root.bar.background : Commons.Color.background
+          borderSpec: Border.flat(Commons.Color.accent, Style.normalBorderWidth)
           padding: Style.space(18)
           radius: Style.cornerRadius
 
@@ -798,7 +878,7 @@ Panel {
                   // Only the affirmative button of a destructive question
                   // wears the warning colour. "Start" gets the accent.
                   readonly property bool warns: index === 1 && root.confirmIsDestructive
-                  readonly property color tone: warns ? root.bar.urgent : Color.accent
+                  readonly property color tone: warns ? root.bar.urgent : Commons.Color.accent
 
                   width: Style.space(88)
                   height: Style.space(34)
@@ -963,13 +1043,13 @@ Panel {
         BorderSurface {
           id: daemonStartButton
           visible: root.daemonFixable
-          readonly property color tone: root.daemonBusy ? Util.alpha(root.bar.foreground, 0.38) : Color.accent
+          readonly property color tone: root.daemonBusy ? Util.alpha(root.bar.foreground, 0.38) : Commons.Color.accent
 
           width: Math.min(parent.width, Style.space(220))
           height: Style.space(38)
           anchors.horizontalCenter: parent.horizontalCenter
           radius: Style.cornerRadius
-          color: daemonStartMouse.containsMouse && !root.daemonBusy ? Util.alpha(Color.accent, 0.12) : "transparent"
+          color: daemonStartMouse.containsMouse && !root.daemonBusy ? Util.alpha(Commons.Color.accent, 0.12) : "transparent"
           borderSpec: Border.flat(daemonStartButton.tone, Style.normalBorderWidth)
 
           Row {
